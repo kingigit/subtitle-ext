@@ -1,0 +1,3 @@
+easyocr
+yt-dlp
+python-docx
