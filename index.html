@@ -104,29 +104,20 @@ label{display:flex;flex-direction:column;gap:4px;font-size:14px;color:var(--sub)
       </div>
       <label>자막 글자색
         <select id="mode">
-          <option value="light">밝은 글자 (흰색·노란색 자막)</option>
+          <option value="light">밝은 글자 (흰색·노란색·하늘색 자막)</option>
           <option value="dark">어두운 글자 (검은색 자막)</option>
-          <option value="none">가공 안 함 (위 두 가지로 안 될 때)</option>
         </select>
       </label>
-      <label>글자 분리 기준 <span id="thrLabel">170</span>
-        <input id="thr" type="range" min="90" max="240" step="5" value="170">
+      <label>글자 찾기 기준 <span id="thrLabel">200</span>
+        <input id="thr" type="range" min="120" max="245" step="5" value="200">
       </label>
       <div class="row">
         <label>확인 간격(초)<input id="interval" type="number" min="0.2" max="5" step="0.1" value="0.5"></label>
-        <label style="flex:1">언어
-          <select id="lang">
-            <option value="kor+eng">한국어 + 영어</option>
-            <option value="kor">한국어만</option>
-            <option value="eng">영어만</option>
-            <option value="jpn+eng">일본어 + 영어</option>
-            <option value="chi_sim+eng">중국어(간체) + 영어</option>
-          </select>
-        </label>
+        <label style="flex:1">인식 언어<input value="한국어 (PaddleOCR)" disabled></label>
       </div>
       <label class="chk"><input id="ts" type="checkbox" checked>문서에 시간 표시 넣기 (예: [00:01:23])</label>
       <div>
-        <div class="small sub" style="margin-bottom:4px">글자 인식기가 보는 화면 (글자가 검게, 배경이 하얗게 보이면 좋아요)</div>
+        <div class="small sub" style="margin-bottom:4px">찾은 자막 줄 (빨간 상자 하나가 한 줄이에요. 자막 줄마다 상자가 하나씩 잡히면 좋아요)</div>
         <canvas id="ocrView" style="width:100%;border:1px solid var(--line);border-radius:8px;background:#fff"></canvas>
       </div>
     </div>
@@ -144,7 +135,7 @@ label{display:flex;flex-direction:column;gap:4px;font-size:14px;color:var(--sub)
     <button id="stop" disabled>중지</button>
   </div>
   <div class="bar"><i id="barFill"></i></div>
-  <p class="small sub" id="status">준비됐어요. 처음 실행할 때는 글자 인식 데이터(수 MB)를 내려받느라 조금 걸려요.</p>
+  <p class="small sub" id="status">준비됐어요. 처음 실행할 때는 한국어 인식 모델(약 13MB)을 내려받아요. 한 번 받으면 저장돼서 다음부터는 바로 시작해요.</p>
 </section>
 
 <style>
@@ -176,15 +167,19 @@ label{display:flex;flex-direction:column;gap:4px;font-size:14px;color:var(--sub)
 <video id="vid" muted playsinline preload="auto" style="position:fixed;left:0;top:0;width:2px;height:2px;opacity:0;pointer-events:none"></video>
 <canvas id="work" hidden></canvas>
 <canvas id="small" hidden></canvas>
+<canvas id="col" hidden></canvas>
+<canvas id="lineC" hidden></canvas>
 
-<script src="https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/ort.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
 <script>
 {
 const $ = id => document.getElementById(id);
-const vid = $('vid'), pv = $('pv'), work = $('work'), small = $('small'), ocrView = $('ocrView');
+const vid = $('vid'), pv = $('pv'), work = $('work'), small = $('small'), ocrView = $('ocrView'), col = $('col'), lineC = $('lineC');
 const st = { file: null, url: null, region: { t: 75, b: 100, l: 0, r: 100 }, segs: [], samples: [],
-  running: false, stop: false, worker: null, workerLang: null };
+  running: false, stop: false, sess: null, dict: null, recH: 48, isProb: null, boxes: [] };
+const MODEL_BASE = 'https://huggingface.co/monkt/paddleocr-onnx/resolve/main/languages/korean/';
+const ORT_BASE = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/';
 
 /* ---------- 유틸 ---------- */
 const pad = n => String(n).padStart(2, '0');
@@ -275,9 +270,7 @@ function drawPreview() {
   c.fillRect(0, y, x, h); c.fillRect(x + w, y, pv.width - x - w, h);
   c.strokeStyle = '#ffd400'; c.lineWidth = Math.max(2, pv.width / 320); c.strokeRect(x, y, w, h);
   $('tLabel').textContent = fmt(vid.currentTime);
-  prepareCrop(); // 인식기가 보는 화면도 갱신
-  ocrView.width = work.width; ocrView.height = work.height;
-  ocrView.getContext('2d').drawImage(work, 0, 0);
+  prepareCrop(); showLines(); // 찾은 자막 줄 화면도 갱신
 }
 function syncInputs() { $('rT').value = Math.round(st.region.t); $('rB').value = Math.round(st.region.b); $('rL').value = Math.round(st.region.l); $('rR').value = Math.round(st.region.r); }
 ['rT', 'rB', 'rL', 'rR'].forEach(id => $(id).addEventListener('input', () => {
@@ -299,26 +292,78 @@ pv.addEventListener('pointermove', e => {
 });
 pv.addEventListener('pointerup', () => { dragFrom = null; });
 
-/* 자막 영역 잘라서 흑백으로 가공 → work 캔버스. 글자 픽셀 비율 반환 */
+/* 자막 영역 잘라내기: 컬러 원본 → col, 글자 위치 표시(흑백) → work. 글자 픽셀 비율 반환 */
 function prepareCrop() {
   const g = regionPx(), sc = Math.min(3, Math.max(1, 240 / g.h));
-  work.width = Math.round(g.w * sc); work.height = Math.round(g.h * sc);
-  const c = work.getContext('2d', { willReadFrequently: true });
-  c.imageSmoothingQuality = 'high';
-  c.drawImage(vid, g.x, g.y, g.w, g.h, 0, 0, work.width, work.height);
-  const img = c.getImageData(0, 0, work.width, work.height), d = img.data, mode = $('mode').value, thr = +$('thr').value;
+  const W = Math.round(g.w * sc), H = Math.round(g.h * sc);
+  col.width = work.width = W; col.height = work.height = H;
+  const cc = col.getContext('2d', { willReadFrequently: true });
+  cc.imageSmoothingQuality = 'high';
+  cc.drawImage(vid, g.x, g.y, g.w, g.h, 0, 0, W, H);
+  const img = cc.getImageData(0, 0, W, H), d = img.data, dark = $('mode').value === 'dark', thr = +$('thr').value;
+  const out = new ImageData(W, H), o = out.data, mask = new Uint8Array(W * H);
   let ink = 0;
-  for (let i = 0; i < d.length; i += 4) {
-    const L = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
-    let v = L;
-    if (mode === 'light') v = L >= thr ? 0 : 255;
-    else if (mode === 'dark') v = L <= 255 - thr ? 0 : 255;
-    if (v === 0) ink++;
-    d[i] = d[i + 1] = d[i + 2] = v;
+  for (let i = 0, p = 0; i < d.length; i += 4, p++) {
+    const mx = Math.max(d[i], d[i + 1], d[i + 2]);
+    const on = dark ? mx <= 255 - thr : mx >= thr;   // 밝은 글자: 가장 밝은 색 성분 기준 (흰·노랑·하늘색 모두)
+    mask[p] = on ? 1 : 0; if (on) ink++;
+    o[i] = o[i + 1] = o[i + 2] = on ? 0 : 255; o[i + 3] = 255;
   }
-  c.putImageData(img, 0, 0);
-  return mode === 'none' ? 1 : ink / (d.length / 4);
+  work.getContext('2d').putImageData(out, 0, 0);
+  st.mask = mask; st.mW = W; st.mH = H;
+  st.boxes = ink / (W * H) < 0.002 ? [] : findLines(mask, W, H);
+  return ink / (W * H);
 }
+
+/* 자막 줄 찾기: 가로로 글자가 몰린 띠를 찾고, 띠 안에서 가장 큰 글자 덩어리만 남김 */
+function findLines(m, W, H) {
+  const rows = new Float32Array(H);
+  for (let y = 0; y < H; y++) { let n = 0; for (let x = 0, i = y * W; x < W; x++, i++) n += m[i]; rows[y] = n; }
+  const maxRow = Math.max(...rows);
+  if (maxRow < 3) return [];
+  const lim = Math.max(3, Math.min(maxRow * 0.08, W * 0.03));   // 가로로 긴 밝은 선 하나에 기준이 휘둘리지 않게
+  const on = Array.from(rows, v => v >= lim);
+  let bands = [];
+  for (let y = 0; y < H; y++) {
+    if (!on[y]) continue;
+    const b = bands[bands.length - 1];
+    if (b && y - b.y2 <= 3) b.y2 = y; else bands.push({ y1: y, y2: y });
+  }
+  bands = bands.filter(b => b.y2 - b.y1 + 1 >= 8);
+  if (!bands.length) return [];
+  const maxBH = Math.max(...bands.map(b => b.y2 - b.y1 + 1));
+  const boxes = [];
+  for (const b of bands) {
+    const bh = b.y2 - b.y1 + 1;
+    if (bh < maxBH * 0.35) continue;
+    const cols = new Uint32Array(W);
+    for (let y = b.y1; y <= b.y2; y++) for (let x = 0, i = y * W; x < W; x++, i++) cols[x] += m[i];
+    // 가까운 글자끼리 묶기 (빈칸이 줄 높이의 1.6배보다 크면 다른 덩어리)
+    const groups = []; let cur = null, gap = 0;
+    for (let x = 0; x < W; x++) {
+      if (cols[x] > 0) {
+        if (cur && gap <= bh * 1.6) { cur.x2 = x; cur.ink += cols[x]; }
+        else { cur = { x1: x, x2: x, ink: cols[x] }; groups.push(cur); }
+        gap = 0;
+      } else gap++;
+    }
+    const best = groups.sort((a, c) => c.ink - a.ink)[0];
+    if (!best || best.x2 - best.x1 < bh * 0.8) continue;
+    const px = Math.round(bh * 0.35), py = Math.round(bh * 0.25);
+    boxes.push({ x: Math.max(0, best.x1 - px), y: Math.max(0, b.y1 - py),
+      w: Math.min(W, best.x2 + px) - Math.max(0, best.x1 - px), h: Math.min(H, b.y2 + py) - Math.max(0, b.y1 - py) });
+  }
+  return boxes;
+}
+function showLines() {
+  ocrView.width = col.width; ocrView.height = col.height;
+  const c = ocrView.getContext('2d');
+  c.drawImage(col, 0, 0);
+  c.strokeStyle = '#ff2d2d'; c.lineWidth = 3;
+  for (const b of st.boxes) c.strokeRect(b.x + 1.5, b.y + 1.5, b.w - 3, b.h - 3);
+  if (!st.boxes.length) { c.fillStyle = 'rgba(0,0,0,.6)'; c.fillRect(0, 0, ocrView.width, 34); c.fillStyle = '#fff'; c.font = '600 18px sans-serif'; c.fillText('이 장면에서는 자막 줄을 못 찾았어요', 10, 23); }
+}
+
 /* 이전 화면과 비교용 축소본 */
 function thumb() {
   small.width = 200; small.height = Math.max(1, Math.round(200 * work.height / work.width));
@@ -335,27 +380,84 @@ function changed(a, b) {
   return n / a.length > 0.003;
 }
 
-/* ---------- 3) 글자 인식 ---------- */
-async function ensureWorker(lang) {
-  if (st.worker && st.workerLang === lang) return;
-  if (st.worker) { await st.worker.terminate(); st.worker = null; }
-  status('글자 인식기 준비 중… (처음에는 언어 데이터를 내려받아서 조금 걸려요)');
-  st.worker = await Tesseract.createWorker(lang, 1, {
-    logger: m => { if (m.status && m.progress != null && m.status !== 'recognizing text') status(`글자 인식기 준비 중… ${Math.round(m.progress * 100)}%`); }
-  });
-  await st.worker.setParameters({ tessedit_pageseg_mode: '6', preserve_interword_spaces: '1' });
-  st.workerLang = lang;
+/* ---------- 3) 글자 인식 (PaddleOCR 한국어 모델, 브라우저 안에서 실행) ---------- */
+async function fetchCached(url, label) {
+  let cache = null;
+  try { cache = await caches.open('hardsub-models-v1'); const hit = await cache.match(url); if (hit) return await hit.arrayBuffer(); } catch (e) {}
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`${label}을(를) 내려받지 못했어요 (${res.status})`);
+  const total = +res.headers.get('content-length') || 0, reader = res.body.getReader(), chunks = [];
+  let got = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value); got += value.length;
+    status(`${label} 내려받는 중… ${total ? Math.round(got / total * 100) + '%' : (got / 1048576).toFixed(1) + 'MB'} (처음 한 번만 받아요)`);
+  }
+  const buf = new Uint8Array(got); let o = 0;
+  for (const c of chunks) { buf.set(c, o); o += c.length; }
+  try { if (cache) await cache.put(url, new Response(buf.slice())); } catch (e) {}
+  return buf.buffer;
 }
-function cleanText(t) {
-  return t.split('\n')
-    .map(l => l.replace(/[|_~`^=<>{}\[\]\\]+/g, ' ').replace(/\s+/g, ' ').trim())
-    .filter(l => (l.match(/[\p{L}\p{N}]/gu) || []).length >= 2)
-    .join('\n');
+async function ensureEngine() {
+  if (st.sess) return;
+  if (typeof ort === 'undefined') throw new Error('인식 엔진을 불러오지 못했어요');
+  ort.env.wasm.wasmPaths = ORT_BASE; ort.env.wasm.numThreads = 1;
+  const dict = await fetchCached(MODEL_BASE + 'dict.txt', '글자 사전');
+  st.dict = new TextDecoder().decode(dict).split(/\r?\n/);
+  while (st.dict.length && st.dict[st.dict.length - 1] === '') st.dict.pop();
+  const model = await fetchCached(MODEL_BASE + 'rec.onnx', '한국어 인식 모델(약 13MB)');
+  status('인식 엔진 준비 중…');
+  st.sess = await ort.InferenceSession.create(model, { executionProviders: ['wasm'], graphOptimizationLevel: 'all' });
+  st.inName = st.sess.inputNames[0]; st.outName = st.sess.outputNames[0];
+  try {
+    const md = st.sess.inputMetadata, shp = md && (md[0] ? md[0].shape : md[st.inName] && md[st.inName].shape);
+    if (shp && typeof shp[2] === 'number' && shp[2] > 0) st.recH = shp[2];
+  } catch (e) {}
+}
+/* 한 줄 이미지 → 글자 */
+async function recLine(b) {
+  const run = async H => {
+    const W = Math.max(16, Math.min(2400, Math.round(b.w * H / b.h)));
+    lineC.width = W; lineC.height = H;
+    const c = lineC.getContext('2d', { willReadFrequently: true });
+    c.imageSmoothingQuality = 'high';
+    c.drawImage(col, b.x, b.y, b.w, b.h, 0, 0, W, H);
+    const d = c.getImageData(0, 0, W, H).data, n = W * H, f = new Float32Array(3 * n);
+    for (let i = 0; i < n; i++) {           // PaddleOCR 방식: BGR 순서, -1~1로 정규화
+      f[i] = d[i * 4 + 2] / 127.5 - 1; f[n + i] = d[i * 4 + 1] / 127.5 - 1; f[2 * n + i] = d[i * 4] / 127.5 - 1;
+    }
+    const out = await st.sess.run({ [st.inName]: new ort.Tensor('float32', f, [1, 3, H, W]) });
+    return decode(out[st.outName]);
+  };
+  try { return await run(st.recH); }
+  catch (e) { st.recH = st.recH === 48 ? 32 : 48; return await run(st.recH); }   // 모델 입력 높이가 다르면 한 번 바꿔서 재시도
+}
+function decode(t) {
+  const dims = t.dims, T = dims[dims.length - 2], C = dims[dims.length - 1], p = t.data, D = st.dict;
+  if (st.isProb === null) { let s = 0, neg = false; for (let j = 0; j < C; j++) { s += p[j]; if (p[j] < 0) neg = true; } st.isProb = !neg && Math.abs(s - 1) < 0.05; }
+  let prev = 0, text = '', conf = 0, cnt = 0;
+  for (let i = 0; i < T; i++) {
+    let mi = 0, mv = -Infinity;
+    for (let j = 0; j < C; j++) { const v = p[i * C + j]; if (v > mv) { mv = v; mi = j; } }
+    if (mi !== 0 && mi !== prev) {
+      let prob = mv;
+      if (!st.isProb) { let s = 0; for (let j = 0; j < C; j++) s += Math.exp(p[i * C + j] - mv); prob = 1 / s; }
+      text += mi - 1 < D.length ? D[mi - 1] : ' ';
+      conf += prob; cnt++;
+    }
+    prev = mi;
+  }
+  return { text: text.replace(/\s+/g, ' ').trim(), score: cnt ? conf / cnt : 0 };
 }
 async function recognize() {
-  const { data } = await st.worker.recognize(work);
-  if ((data.confidence ?? 100) < 45) return '';
-  return cleanText(data.text || '');
+  const lines = [];
+  for (const b of st.boxes) {
+    const r = await recLine(b);
+    const good = (r.text.match(/[가-힣]/g) || []).length >= 1 || (r.text.match(/[\p{L}\p{N}]/gu) || []).length >= 2;
+    if (r.score >= 0.6 && good) lines.push(r.text);
+  }
+  return lines.join('\n');
 }
 
 /* 같은 자막 합치기 */
@@ -384,16 +486,16 @@ async function run() {
   const step = Math.max(0.2, +$('interval').value || 0.5), dur = vid.duration;
   st.running = true; st.stop = false; st.samples = [];
   $('start').disabled = true; $('stop').disabled = false;
-  ['file', 'mode', 'thr', 'lang', 'interval', 'rT', 'rB', 'rL', 'rR', 'tRange'].forEach(id => $(id).disabled = true);
+  ['file', 'mode', 'thr', 'interval', 'rT', 'rB', 'rL', 'rR', 'tRange'].forEach(id => $(id).disabled = true);
   try {
-    await ensureWorker($('lang').value);
+    await ensureEngine();
     let last = null, lastText = '', ocrN = 0, found = 0;
     const t0 = performance.now();
     for (let t = 0; t < dur && !st.stop; t += step) {
       await seek(t);
-      const ink = prepareCrop();
+      prepareCrop();
       let text;
-      if (ink < 0.002) { text = ''; last = null; lastText = ''; }   // 글자 없음 → 인식 생략
+      if (!st.boxes.length) { text = ''; last = null; lastText = ''; }   // 글자 없음 → 인식 생략
       else {
         const th = thumb();
         if (!changed(th, last)) text = lastText;                   // 화면 그대로 → 인식 생략
@@ -404,19 +506,19 @@ async function run() {
       $('barFill').style.width = (done * 100).toFixed(1) + '%';
       if (st.samples.length % 10 === 1) found = merge(st.samples, step).length;
       status(`${fmt(t)} / ${fmt(dur)} 확인 중 · 남은 시간 약 ${fmt(el / done - el)} · 찾은 자막 ${found}개`);
-      if (st.samples.length % 20 === 0) { ocrView.width = work.width; ocrView.height = work.height; ocrView.getContext('2d').drawImage(work, 0, 0); }
+      if (st.samples.length % 10 === 0) showLines();
     }
     st.segs = merge(st.samples, step);
     status(st.stop ? `중지했어요. 그때까지 찾은 자막 ${st.segs.length}개예요.` : `끝났어요. 자막 ${st.segs.length}개를 찾았어요 (글자 인식 ${ocrN}회).`);
     if (!st.stop) $('barFill').style.width = '100%';
-    if (!st.segs.length) status('자막을 찾지 못했어요. 노란 상자가 자막을 감싸는지, "인식기가 보는 화면"에 글자가 검게 보이는지 확인하고 글자색·분리 기준을 바꿔 보세요.');
+    if (!st.segs.length) status('자막을 찾지 못했어요. 노란 상자가 자막을 감싸는지, "찾은 자막 줄"에 빨간 상자가 잡히는지 확인하고 글자색·글자 찾기 기준을 바꿔 보세요.');
   } catch (e) {
     console.error(e);
     status('오류가 났어요: ' + (e && e.message || e) + ' (인터넷 연결을 확인하고 새로고침해 보세요)');
   } finally {
     st.running = false;
     $('start').disabled = false; $('stop').disabled = true;
-    ['file', 'mode', 'thr', 'lang', 'interval', 'rT', 'rB', 'rL', 'rR', 'tRange'].forEach(id => $(id).disabled = false);
+    ['file', 'mode', 'thr', 'interval', 'rT', 'rB', 'rL', 'rR', 'tRange'].forEach(id => $(id).disabled = false);
     renderResults();
   }
 }

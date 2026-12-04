@@ -1,5 +1,5 @@
 // 앱 설치(PWA)와 빠른 재방문을 위한 간단한 캐시
-const CACHE = 'hardsub-v1';
+const CACHE = 'hardsub-v2';
 const SHELL = ['./', 'index.html', 'manifest.webmanifest', 'icon.svg'];
 
 self.addEventListener('install', e => {
