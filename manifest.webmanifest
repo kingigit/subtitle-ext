@@ -1,0 +1,14 @@
+{
+  "name": "화면 자막 추출기",
+  "short_name": "자막 추출기",
+  "description": "영상 화면에 박힌 자막을 읽어 Word 문서로 저장합니다.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#ffffff",
+  "theme_color": "#14213d",
+  "lang": "ko",
+  "icons": [
+    { "src": "icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
+  ]
+}
