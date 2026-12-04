@@ -1,0 +1,68 @@
+name: Build Windows EXE
+
+on:
+  workflow_dispatch:
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+          pip install easyocr yt-dlp python-docx pyinstaller
+
+      - name: Download OCR models (Korean + English)
+        run: python -c "import easyocr; easyocr.Reader(['ko','en'], gpu=False, model_storage_directory='models', verbose=False)"
+
+      - name: Build with PyInstaller
+        run: >
+          pyinstaller --noconfirm --clean --windowed --onedir
+          --name HardsubExtractor
+          --add-data "models;models"
+          --collect-data easyocr
+          --collect-data docx
+          --collect-submodules yt_dlp
+          hardsub_extractor.py
+
+      - name: Self-test the built EXE
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath "dist\HardsubExtractor\HardsubExtractor.exe" -ArgumentList "--selftest" -Wait -PassThru
+          if (Test-Path selftest.log) { Get-Content selftest.log -Encoding UTF8 } else { Write-Host "selftest.log not found" }
+          if ($p.ExitCode -ne 0) { Write-Error "Self-test failed (exit code $($p.ExitCode))"; exit 1 }
+
+      - name: Package zip
+        shell: pwsh
+        run: |
+          Copy-Item README.txt "dist\HardsubExtractor\"
+          7z a -tzip HardsubExtractor-windows.zip ".\dist\HardsubExtractor"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: HardsubExtractor-windows
+          path: HardsubExtractor-windows.zip
+          retention-days: 30
+
+      - name: Attach to release
+        if: github.event_name == 'release'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: HardsubExtractor-windows.zip
